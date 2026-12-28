@@ -1,5 +1,6 @@
 """Flask webhook endpoint and Telegram conversation logic."""
 import hmac
+import threading
 from flask import Flask, request, jsonify
 import requests
 
@@ -10,14 +11,26 @@ from config import (
 )
 from gemini_service import generate_flashcards
 from telegram_service import (
-    send_message, answer_callback, edit_message, telegram_request
+    send_message,
+    answer_callback,
+    edit_message,
+    download_file,
 )
 
 app = Flask(__name__)
 
-# Simple in-memory storage for a classroom/demo project.
-# Pending lectures and generated cards are cleared if the service restarts.
+# Simple in-memory storage. Cleared if Render restarts.
 user_sessions = {}
+
+SUPPORTED_MIME_TYPES = {
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "text/plain",
+}
+MAX_FILE_SIZE_BYTES = 18 * 1024 * 1024  # 18 MB (Telegram Bot API limit is 20 MB)
+
 
 def set_webhook():
     if not TELEGRAM_BOT_TOKEN:
@@ -42,6 +55,7 @@ def set_webhook():
     except requests.RequestException as exc:
         print("Webhook registration failed:", exc)
         return False
+
 
 def _show_card(chat_id, message_id, cards, index, reveal=False):
     card = cards[index]
@@ -69,27 +83,85 @@ def _show_card(chat_id, message_id, cards, index, reveal=False):
     else:
         edit_message(chat_id, message_id, text, markup)
 
+
 def handle_message(message):
     chat_id = message["chat"]["id"]
     text = (message.get("text") or "").strip()
-    if not text:
-        send_message(chat_id, "أرسلي نص المحاضرة كنص مكتوب حتى أستطيع إنشاء البطاقات.")
-        return
+    caption = (message.get("caption") or "").strip()
 
     if text == "/start":
         user_sessions[chat_id] = {"stage": "lecture"}
         send_message(
             chat_id,
             "مرحباً بك في StudyCards AI 🎓\n\n"
-            "أرسل نص المحاضرة، وسأحوّله إلى بطاقات سؤال وجواب للمراجعة."
+            "أرسل لي:\n"
+            "• نص المحاضرة\n"
+            "• أو صورة (سبورة / شريحة)\n"
+            "• أو ملف PDF أو TXT\n\n"
+            "وسأحوّلها إلى بطاقات سؤال وجواب للمراجعة."
         )
         return
 
     if text == "/help":
-        send_message(chat_id, "أرسل /start للبدء، ثم أرسل نص المحاضرة وحدد عدد البطاقات.")
+        send_message(
+            chat_id,
+            "أرسل /start للبدء، ثم أرسل نص المحاضرة أو صورة أو ملف PDF/TXT، وبعدها حدد عدد البطاقات."
+        )
+        return
+
+    # 1) إذا أرسل المستخدم صورة
+    if message.get("photo"):
+        largest_photo = message["photo"][-1]
+        user_sessions[chat_id] = {
+            "stage": "count",
+            "input_type": "file",
+            "file_id": largest_photo["file_id"],
+            "mime_type": "image/jpeg",
+            "caption": caption,
+        }
+        send_message(chat_id, "📸 تم استلام الصورة! كم بطاقة تريد؟ أرسل رقماً من 1 إلى 20.")
+        return
+
+    # 2) إذا أرسل المستخدم ملفاً (PDF / صورة كملف / TXT)
+    if message.get("document"):
+        doc = message["document"]
+        mime_type = (doc.get("mime_type") or "").lower()
+        file_name = (doc.get("file_name") or "").lower()
+        file_size = doc.get("file_size") or 0
+
+        if not mime_type and file_name.endswith(".pdf"):
+            mime_type = "application/pdf"
+        elif file_name.endswith((".txt", ".md")):
+            mime_type = "text/plain"
+
+        if mime_type not in SUPPORTED_MIME_TYPES:
+            send_message(
+                chat_id,
+                "صيغة الملف غير مدعومة حالياً.\nأرسل ملف PDF أو صورة (JPG/PNG/WEBP) أو ملف TXT."
+            )
+            return
+
+        if file_size > MAX_FILE_SIZE_BYTES:
+            send_message(chat_id, "حجم الملف كبير جداً (الحد الأقصى 18 ميجابايت).")
+            return
+
+        user_sessions[chat_id] = {
+            "stage": "count",
+            "input_type": "file",
+            "file_id": doc["file_id"],
+            "mime_type": mime_type,
+            "caption": caption,
+        }
+        send_message(chat_id, "📄 تم استلام الملف! كم بطاقة تريد؟ أرسل رقماً من 1 إلى 20.")
+        return
+
+    if not text:
+        send_message(chat_id, "أرسل نص المحاضرة أو صورة أو ملف PDF/TXT حتى أستطيع إنشاء البطاقات.")
         return
 
     session = user_sessions.setdefault(chat_id, {"stage": "lecture"})
+
+    # 3) استقبال عدد البطاقات وتوليدها
     if session.get("stage") == "count":
         try:
             count = int(text)
@@ -99,21 +171,48 @@ def handle_message(message):
             send_message(chat_id, "من فضلك أرسل رقماً من 1 إلى 20.")
             return
 
-        send_message(chat_id, "⏳ أعمل الآن على إعداد بطاقات المراجعة...")
+        send_message(chat_id, "⏳ أعمل الآن على قراءة المحتوى وإعداد بطاقات المراجعة...")
         try:
-            cards = generate_flashcards(session["lecture"], count)
-            session.update({"stage": "cards", "cards": cards})
+            if session.get("input_type") == "file":
+                file_bytes = download_file(session["file_id"])
+                mime_type = session["mime_type"]
+                if mime_type == "text/plain":
+                    lecture_text = file_bytes.decode("utf-8", errors="ignore")
+                    cards = generate_flashcards(
+                        lecture_text=lecture_text,
+                        count=count,
+                        caption=session.get("caption"),
+                    )
+                else:
+                    cards = generate_flashcards(
+                        count=count,
+                        file_bytes=file_bytes,
+                        mime_type=mime_type,
+                        caption=session.get("caption"),
+                    )
+            else:
+                cards = generate_flashcards(lecture_text=session["lecture"], count=count)
+
+            user_sessions[chat_id] = {"stage": "cards", "cards": cards}
             send_message(chat_id, f"تم إنشاء {len(cards)} بطاقة بنجاح! لنبدأ المراجعة 👇")
             _show_card(chat_id, None, cards, 0)
         except Exception as exc:
             print("Flashcard generation error:", exc)
-            session["stage"] = "lecture"
-            send_message(chat_id, "حدث خطأ أثناء إنشاء البطاقات. تأكد من إعداد Gemini API ثم أرسل /start للمحاولة مجدداً.")
+            user_sessions[chat_id] = {"stage": "lecture"}
+            send_message(
+                chat_id,
+                "حدث خطأ أثناء قراءة المحتوى أو إنشاء البطاقات. حاول مجدداً بإرسال /start."
+            )
         return
 
-    session["lecture"] = text
-    session["stage"] = "count"
+    # 4) استقبال نص محاضرة عادي
+    user_sessions[chat_id] = {
+        "stage": "count",
+        "input_type": "text",
+        "lecture": text,
+    }
     send_message(chat_id, "كم بطاقة تريد؟ أرسل رقماً من 1 إلى 20.")
+
 
 def handle_callback(callback):
     query_id = callback["id"]
@@ -146,9 +245,21 @@ def handle_callback(callback):
         print("Callback error:", exc)
         answer_callback(query_id, "تعذر تنفيذ الطلب.")
 
+
+def _process_update(update):
+    try:
+        if "message" in update:
+            handle_message(update["message"])
+        elif "callback_query" in update:
+            handle_callback(update["callback_query"])
+    except Exception as exc:
+        print("Update handling error:", exc)
+
+
 @app.get("/")
 def health():
     return jsonify({"status": "StudyCards AI is running"})
+
 
 @app.post("/webhook")
 def webhook():
@@ -158,11 +269,6 @@ def webhook():
             return jsonify({"error": "unauthorized"}), 401
 
     update = request.get_json(silent=True) or {}
-    try:
-        if "message" in update:
-            handle_message(update["message"])
-        elif "callback_query" in update:
-            handle_callback(update["callback_query"])
-    except Exception as exc:
-        print("Update handling error:", exc)
+    # الرد فوراً على تيليجرام وتشغيل المعالجة في الخلفية لمنع إعادة الإرسال
+    threading.Thread(target=_process_update, args=(update,), daemon=True).start()
     return jsonify({"ok": True})

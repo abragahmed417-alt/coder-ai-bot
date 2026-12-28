@@ -19,6 +19,18 @@ def telegram_request(method, payload=None):
     return result.get("result")
 
 
+def download_file(file_id):
+    """Download a file or photo from Telegram servers as bytes."""
+    file_info = telegram_request("getFile", {"file_id": file_id})
+    file_path = file_info.get("file_path")
+    if not file_path:
+        raise RuntimeError("لم يتم العثور على مسار الملف في تيليجرام.")
+    url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+    return response.content
+
+
 def send_message(chat_id, text, reply_markup=None):
     payload = {"chat_id": chat_id, "text": text}
     if reply_markup:

@@ -2,7 +2,9 @@
 import json
 import re
 from google import genai
+from google.genai import types
 from config import GEMINI_API_KEYS, GEMINI_MODELS
+
 
 def _extract_json(text):
     """Extract a JSON array even if the model wraps it in Markdown fences."""
@@ -12,19 +14,29 @@ def _extract_json(text):
         raise ValueError("Gemini did not return a JSON array.")
     return json.loads(cleaned[start:end + 1])
 
-def generate_flashcards(lecture_text, count):
+
+def generate_flashcards(
+    lecture_text=None, count=5, file_bytes=None, mime_type=None, caption=None
+):
     if not GEMINI_API_KEYS:
         raise RuntimeError("لم تتم إضافة GEMINI_API_KEYS في إعدادات البيئة.")
 
-    prompt = f"""
-أنت مساعد تعليمي. أنشئ {count} بطاقة مراجعة باللغة العربية اعتماداً حصراً
-على نص المحاضرة التالي. لا تضف معلومات من خارج النص.
-اجعل كل بطاقة سؤالاً واضحاً وإجابة دقيقة ومختصرة.
-أعد النتيجة بصيغة JSON صحيحة فقط، وهي مصفوفة من عناصر بالشكل:
-[{{"question": "السؤال", "answer": "الإجابة"}}]
-نص المحاضرة:
-{lecture_text}
-"""
+    base_instruction = (
+        f"أنت مساعد تعليمي. أنشئ {count} بطاقة مراجعة باللغة العربية اعتماداً حصراً "
+        "على محتوى المحاضرة المرفق (نص أو صورة أو ملف). لا تضف معلومات من خارج المحتوى.\n"
+        "اجعل كل بطاقة سؤالاً واضحاً وإجابة دقيقة ومختصرة.\n"
+        "أعد النتيجة بصيغة JSON صحيحة فقط، وهي مصفوفة من عناصر بالشكل:\n"
+        '[{"question": "السؤال", "answer": "الإجابة"}]'
+    )
+
+    contents = [base_instruction]
+    if caption:
+        contents.append(f"ملاحظة المستخدم:\n{caption}")
+    if lecture_text:
+        contents.append(f"نص المحاضرة:\n{lecture_text}")
+    if file_bytes and mime_type:
+        contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+
     last_error = None
     for api_key in GEMINI_API_KEYS:
         client = genai.Client(api_key=api_key)
@@ -32,12 +44,14 @@ def generate_flashcards(lecture_text, count):
             try:
                 response = client.models.generate_content(
                     model=model,
-                    contents=prompt,
+                    contents=contents,
                 )
                 cards = _extract_json(response.text or "")
                 valid_cards = [
-                    {"question": str(card["question"]).strip(),
-                     "answer": str(card["answer"]).strip()}
+                    {
+                        "question": str(card["question"]).strip(),
+                        "answer": str(card["answer"]).strip(),
+                    }
                     for card in cards
                     if isinstance(card, dict) and card.get("question") and card.get("answer")
                 ]
